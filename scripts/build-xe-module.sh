@@ -134,6 +134,17 @@ if "xe_gt_oc_init(gt)" not in s:
     else:
         sys.exit("  !! xe_gt.c init anchor not found — hand-place xe_gt_oc_init(gt)")
 open(gt, "w").write(s)
+# xe_guc_pc.c: allow max_freq up to live RPa when PCODE freq_offset raises it above rp0
+pc = XE + "/xe_guc_pc.c"; s = open(pc).read()
+if "xe_guc_pc_get_rpa_freq(pc)" not in s.split("pc_set_max_freq(")[1][:400]:
+    old_pc = "\tif (freq < pc->rpn_freq || freq > pc->rp0_freq)\n\t\treturn -EINVAL;\n\n\treturn pc_action_set_param(pc,\n\t\t\t\t   SLPC_PARAM_GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ,"
+    new_pc = "\tif (freq < pc->rpn_freq ||\n\t    (freq > pc->rp0_freq && freq > xe_guc_pc_get_rpa_freq(pc)))\n\t\treturn -EINVAL;\n\n\treturn pc_action_set_param(pc,\n\t\t\t\t   SLPC_PARAM_GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ,"
+    if old_pc in s:
+        s = s.replace(old_pc, new_pc, 1)
+        open(pc, "w").write(s)
+        print("  xe_guc_pc.c: +live RPa ceiling in pc_set_max_freq()")
+    else:
+        sys.exit("  !! xe_guc_pc.c pc_set_max_freq anchor not found")
 PY
 
 # ---------------------------------------------------------------------------

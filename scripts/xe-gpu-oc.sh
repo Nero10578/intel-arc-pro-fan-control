@@ -23,7 +23,8 @@ DEV="/sys/bus/pci/devices/$GPU"
 OC="$DEV/tile0/gt0/oc/vf_curve"
 MS="$DEV/tile0/gt0/oc/mem_speed"
 TL="$DEV/tile0/gt0/oc/temp_limit"
-NPTS=85
+FO="$DEV/tile0/gt0/oc/freq_offset"
+NPTS=86
 VMIN=400
 VMAX=1200
 MEM_MIN=14000
@@ -31,6 +32,9 @@ MEM_MAX=24000
 MEM_STOCK=19000
 TEMP_MIN=60
 TEMP_MAX=100
+FREQ_MIN=-300
+FREQ_MAX=1000
+FREQ_STOCK=0
 TEMP_STOCK=100
 STOCKDIR=/var/lib/xe-gpu-oc
 STOCK="$STOCKDIR/stock-curve"
@@ -43,6 +47,7 @@ need_root(){ [ "$(id -u)" -eq 0 ] || die "must run as root (sudo)"; }
 have_oc(){ [ -e "$OC" ] || die "OC interface not found ($OC) - xe_gt_oc patch not loaded?"; }
 have_mem(){ [ -e "$MS" ] || die "mem_speed interface not found ($MS) - update the xe_gt_oc patch"; }
 have_temp(){ [ -e "$TL" ] || die "temp_limit interface not found ($TL) - update the xe_gt_oc patch"; }
+have_freq(){ [ -e "$FO" ] || die "freq_offset interface not found ($FO) - update the xe_gt_oc patch"; }
 wake(){ echo on > "$DEV/power/control" 2>/dev/null || true; }
 
 read_curve(){ cat "$OC"; }
@@ -63,9 +68,17 @@ persist_kv(){
 conf_get(){ local k="$1"; [ -r "$CONF" ] && . "$CONF" 2>/dev/null || true; eval "echo \"\${$k:-}\""; }
 
 apply_offset(){ # $1 = offset mV, $2 = optional max mV ceiling (defaults to VMAX)
-  local hi="${2:-$VMAX}"
-  awk -v o="$1" -v lo="$VMIN" -v hi="$hi" \
-    '{ v=$2+o; if(v<lo)v=lo; if(v>hi)v=hi; printf "%d %d\n",$1,v }' "$STOCK" > "$OC"; }
+  local hi="${2:-$VMAX}" f=0 base
+  [ -e "$FO" ] && f=$(cat "$FO" 2>/dev/null || echo 0)
+  if [ "${f:-0}" != "0" ]; then
+    echo 0 > "$FO"; echo "$f" > "$FO"
+    base=$(read_curve)
+    printf '%s\n' "$base" | awk -v o="$1" -v lo="$VMIN" -v hi="$hi" \
+      '{ v=$2+o; if(v<lo)v=lo; if(v>hi)v=hi; printf "%d %d\n",$1,v }' > "$OC"
+  else
+    awk -v o="$1" -v lo="$VMIN" -v hi="$hi" \
+      '{ v=$2+o; if(v<lo)v=lo; if(v>hi)v=hi; printf "%d %d\n",$1,v }' "$STOCK" > "$OC"
+  fi; }
 
 cmd_read(){
   wake; have_oc
@@ -74,6 +87,7 @@ cmd_read(){
   echo
   [ -e "$MS" ] && echo "memory speed: $(cat "$MS") Mbps"
   [ -e "$TL" ] && echo "temp limit:   $(cat "$TL") degC"
+  [ -e "$FO" ] && echo "freq offset:  $(cat "$FO") MHz"
   true
 }
 
@@ -132,13 +146,24 @@ cmd_temp(){ # $1 = temperature throttle limit in degrees C, persisted
   echo "temperature limit = ${c} degC, persisted."
 }
 
+
+cmd_freq(){ # $1 = GPU frequency offset in MHz (e.g. 300 = +300 MHz), persisted
+  need_root
+  local off="$1"; [[ "$off" =~ ^-?[0-9]+$ ]] || die "freq offset must be integer MHz"
+  (( off >= FREQ_MIN && off <= FREQ_MAX )) || die "freq offset must be ${FREQ_MIN}..${FREQ_MAX} MHz"
+  wake; have_freq
+  echo 0 > "$FO"; echo "$off" > "$FO"; persist_kv FREQ_OFFSET "$off"
+  echo "freq offset = ${off} MHz (persisted; note: PCODE shifts VF curve, apply voltage offset after freq)."
+}
+
 cmd_reset(){
   need_root; wake; have_oc
+  [ -e "$FO" ] && echo "$FREQ_STOCK" > "$FO" || true
   [ -f "$STOCK" ] && cat "$STOCK" > "$OC"
   [ -e "$MS" ] && echo "$MEM_STOCK" > "$MS" || true
   [ -e "$TL" ] && echo "$TEMP_STOCK" > "$TL" || true
   rm -f "$APPLIED"; persist_kv VOLTAGE_OFFSET 0; persist_kv VOLTAGE_MAX "$VMAX"
-  persist_kv MEM_SPEED "$MEM_STOCK"; persist_kv TEMP_LIMIT "$TEMP_STOCK"
+  persist_kv FREQ_OFFSET "$FREQ_STOCK"; persist_kv MEM_SPEED "$MEM_STOCK"; persist_kv TEMP_LIMIT "$TEMP_STOCK"
   echo "restored stock VF curve + memory speed + temp limit (persisted state cleared)."
 }
 
@@ -167,7 +192,10 @@ cmd_boot(){ # re-apply persisted choices (xe-gpu-oc.service)
   mkdir -p "$(dirname "$BOOT_PENDING")"; : > "$BOOT_PENDING"; sync 2>/dev/null || true
   . "$CONF" 2>/dev/null || true
   wake
-  local v="${VOLTAGE_OFFSET:-0}" m="${MEM_SPEED:-}" t="${TEMP_LIMIT:-}" vmax="${VOLTAGE_MAX:-$VMAX}"
+  local f="${FREQ_OFFSET:-0}" v="${VOLTAGE_OFFSET:-0}" m="${MEM_SPEED:-}" t="${TEMP_LIMIT:-}" vmax="${VOLTAGE_MAX:-$VMAX}"
+  if [ -e "$FO" ] && [[ "$f" =~ ^-?[0-9]+$ ]] && [ "$f" != "0" ]; then
+    echo 0 > "$FO"; echo "$f" > "$FO"; echo "boot: freq offset ${f} MHz"
+  fi
   if [ -e "$OC" ]; then
     if [ "$v" = "custom" ] && [ -f "$APPLIED" ]; then
       cat "$APPLIED" > "$OC"; echo "boot: custom curve"
@@ -195,8 +223,8 @@ cmd_profile(){ # save|load|list|names|delete a named OC profile (voltage/memory/
       for f in "$PROFDIR"/*.conf; do
         [ -e "$f" ] || continue; found=1; n=$(basename "$f" .conf)
         ( . "$f" 2>/dev/null
-          printf "%-16s offset=%-7s max=%-5s mem=%-6s temp=%s\n" "$n" \
-            "${VOLTAGE_OFFSET:-0}" "${VOLTAGE_MAX:-$VMAX}" "${MEM_SPEED:-$MEM_STOCK}" "${TEMP_LIMIT:-$TEMP_STOCK}" )
+          printf "%-16s freq=%-6s offset=%-7s max=%-5s mem=%-6s temp=%s\n" "$n" \
+            "${FREQ_OFFSET:-0}" "${VOLTAGE_OFFSET:-0}" "${VOLTAGE_MAX:-$VMAX}" "${MEM_SPEED:-$MEM_STOCK}" "${TEMP_LIMIT:-$TEMP_STOCK}" )
       done
       [ "$found" = 1 ] || echo "(no saved profiles)"
       ;;
@@ -208,9 +236,10 @@ cmd_profile(){ # save|load|list|names|delete a named OC profile (voltage/memory/
       need_root; local name="${1:?profile name required}"; prof_name_ok "$name"
       [ -r "$CONF" ] || die "nothing applied yet to save (apply an OC first)"
       mkdir -p "$PROFDIR"
-      local VOLTAGE_OFFSET VOLTAGE_MAX MEM_SPEED TEMP_LIMIT
+      local FREQ_OFFSET VOLTAGE_OFFSET VOLTAGE_MAX MEM_SPEED TEMP_LIMIT
       . "$CONF" 2>/dev/null || true
-      { echo "VOLTAGE_OFFSET=${VOLTAGE_OFFSET:-0}"
+      { echo "FREQ_OFFSET=${FREQ_OFFSET:-0}"
+        echo "VOLTAGE_OFFSET=${VOLTAGE_OFFSET:-0}"
         echo "VOLTAGE_MAX=${VOLTAGE_MAX:-$VMAX}"
         echo "MEM_SPEED=${MEM_SPEED:-$MEM_STOCK}"
         echo "TEMP_LIMIT=${TEMP_LIMIT:-$TEMP_STOCK}"; } > "$PROFDIR/$name.conf"
@@ -224,9 +253,10 @@ cmd_profile(){ # save|load|list|names|delete a named OC profile (voltage/memory/
     load)
       need_root; local name="${1:?profile name required}"; prof_name_ok "$name"
       local pf="$PROFDIR/$name.conf"; [ -r "$pf" ] || die "no such profile '$name'"
-      local VOLTAGE_OFFSET VOLTAGE_MAX MEM_SPEED TEMP_LIMIT
+      local FREQ_OFFSET VOLTAGE_OFFSET VOLTAGE_MAX MEM_SPEED TEMP_LIMIT
       . "$pf"
       wake; have_oc; save_stock
+      if [ -e "$FO" ]; then echo 0 > "$FO"; echo "${FREQ_OFFSET:-0}" > "$FO"; persist_kv FREQ_OFFSET "${FREQ_OFFSET:-0}"; fi
       if [ "${VOLTAGE_OFFSET:-0}" = custom ] && [ -f "$PROFDIR/$name.curve" ]; then
         cat "$PROFDIR/$name.curve" > "$OC"; read_curve > "$APPLIED"; persist_kv VOLTAGE_OFFSET custom
       else
@@ -246,11 +276,13 @@ cmd_profile(){ # save|load|list|names|delete a named OC profile (voltage/memory/
 }
 
 cmd_status(){
+  echo "freq_offset=$(conf_get FREQ_OFFSET)"
   echo "offset=$(conf_get VOLTAGE_OFFSET)"
   echo "mem_speed=$(conf_get MEM_SPEED)"
   echo "temp_limit=$(conf_get TEMP_LIMIT)"
   [ -e "$MS" ] && echo "mem_speed_live=$(cat "$MS" 2>/dev/null)"
   [ -e "$TL" ] && echo "temp_limit_live=$(cat "$TL" 2>/dev/null)"
+  [ -e "$FO" ] && echo "freq_offset_live=$(cat "$FO" 2>/dev/null)"
   true
 }
 
@@ -262,6 +294,7 @@ xe-gpu-oc.sh - Arc Pro B60/B70 overclocking (Linux)
                     optional max clamps the peak voltage (mV)
   set <idx> <mV>    set a single VF-curve point
   curve <idx:mV>... write a full/partial custom VF curve (one transaction)
+  freq <±MHz>       set GPU frequency offset in MHz, e.g. 'freq 300' = +300 MHz
   mem <Mbps>        set VRAM (GDDR6) memory speed, e.g. 'mem 20000' = 20 Gbps
   temp <degC>       set the GPU temperature (throttle) limit, e.g. 'temp 95'
   reset             restore stock curve + memory speed + temp limit
@@ -281,6 +314,7 @@ case "${1:-}" in
   offset) cmd_offset "${2:?offset mV required}" "${3:-}" ;;
   set)    cmd_set "${2:?index}" "${3:?mV}" ;;
   curve)  shift; cmd_curve "$@" ;;
+  freq)   cmd_freq "${2:?offset MHz required}" ;;
   mem)    cmd_mem "${2:?Mbps required}" ;;
   temp)   cmd_temp "${2:?degC required}" ;;
   reset)  cmd_reset ;;

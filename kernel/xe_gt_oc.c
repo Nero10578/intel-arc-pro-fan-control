@@ -35,6 +35,7 @@
 
 #include <linux/cleanup.h>
 #include <linux/kobject.h>
+#include <linux/delay.h>
 #include <linux/sysfs.h>
 
 #include <drm/drm_managed.h>
@@ -257,6 +258,79 @@ static ssize_t temp_limit_store(struct kobject *kobj, struct kobj_attribute *att
 	return count;
 }
 
+
+/* GPU frequency offset (MHz) via LATE_BINDING domain 0x03 ((param=0 << 3) | domain=3):
+ * min=(0x5e,0,0x03), max=(0x5e,1,0x03), read=(0x5e,5,0x03),
+ * set=(0x5e,6,0x03) d0=(s32)MHz, commit=(0x5e,8,0x03) polling (c0 & 0xf0000) == 0.
+ * Writing freq_offset causes PCODE to update RPa and shift the VF curve. */
+#define OC_FREQ_DOMAIN          0x03
+#define OC_MBOX_FREQ_MIN        PCODE_MBOX(0x5e, 0x0, OC_FREQ_DOMAIN)
+#define OC_MBOX_FREQ_MAX        PCODE_MBOX(0x5e, 0x1, OC_FREQ_DOMAIN)
+#define OC_MBOX_FREQ_READ       PCODE_MBOX(0x5e, 0x5, OC_FREQ_DOMAIN)
+#define OC_MBOX_FREQ_SET        PCODE_MBOX(0x5e, 0x6, OC_FREQ_DOMAIN)
+#define OC_MBOX_FREQ_COMMIT     PCODE_MBOX(0x5e, 0x8, OC_FREQ_DOMAIN)
+#define OC_FREQ_MIN_FALLBACK    (-300)
+#define OC_FREQ_MAX_FALLBACK    1000
+
+static ssize_t freq_offset_show(struct kobject *kobj, struct kobj_attribute *attr,
+				char *buf)
+{
+	struct xe_device *xe = oc_kobj_to_xe(kobj);
+	struct xe_tile *tile = xe_device_get_root_tile(xe);
+	u32 val = 0, hi = 0;
+	int ret;
+
+	guard(xe_pm_runtime)(xe);
+
+	ret = xe_pcode_read(tile, OC_MBOX_FREQ_READ, &val, &hi);
+	if (ret)
+		val = 0;
+
+	return sysfs_emit(buf, "%d\n", (s32)val);
+}
+
+static ssize_t freq_offset_store(struct kobject *kobj, struct kobj_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct xe_device *xe = oc_kobj_to_xe(kobj);
+	struct xe_tile *tile = xe_device_get_root_tile(xe);
+	s32 offset, min_off = OC_FREQ_MIN_FALLBACK, max_off = OC_FREQ_MAX_FALLBACK;
+	u32 lo = 0, hi = 0, c0 = 0, c1 = 0;
+	int i, ret;
+
+	ret = kstrtos32(buf, 0, &offset);
+	if (ret)
+		return ret;
+
+	guard(xe_pm_runtime)(xe);
+
+	if (!xe_pcode_read(tile, OC_MBOX_FREQ_MIN, &lo, &hi))
+		min_off = max_t(s32, (s32)lo, OC_FREQ_MIN_FALLBACK);
+	lo = 0; hi = 0;
+	if (!xe_pcode_read(tile, OC_MBOX_FREQ_MAX, &lo, &hi))
+		max_off = min_t(s32, (s32)lo, OC_FREQ_MAX_FALLBACK);
+
+	if (offset < min_off || offset > max_off)
+		return -EINVAL;
+
+	ret = xe_pcode_write64_timeout(tile, OC_MBOX_FREQ_SET, (u32)offset, 0, 1);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < 10; i++) {
+		usleep_range(1000, 2000);
+		c0 = 0;
+		c1 = 0;
+		ret = xe_pcode_read(tile, OC_MBOX_FREQ_COMMIT, &c0, &c1);
+		if (ret || (c0 & 0xf0000) == 0)
+			break;
+	}
+
+	return count;
+}
+
+static struct kobj_attribute attr_freq_offset = __ATTR_RW(freq_offset);
+
 static struct kobj_attribute attr_vf_curve = __ATTR_RW(vf_curve);
 static struct kobj_attribute attr_mem_speed = __ATTR_RW(mem_speed);
 static struct kobj_attribute attr_temp_limit = __ATTR_RW(temp_limit);
@@ -265,6 +339,7 @@ static const struct attribute *oc_attrs[] = {
 	&attr_vf_curve.attr,
 	&attr_mem_speed.attr,
 	&attr_temp_limit.attr,
+	&attr_freq_offset.attr,
 	NULL,
 };
 

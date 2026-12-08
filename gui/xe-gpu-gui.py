@@ -149,7 +149,7 @@ class XeGpu:
         gt = os.path.join(self.card or "", "device/tile0/gt0/freq0")
         g = lambda n: _int(os.path.join(gt, n))  # noqa: E731
         return {"cur": g("cur_freq"), "act": g("act_freq"), "min": g("min_freq"),
-                "max": g("max_freq"), "rpn": g("rpn_freq"), "rp0": g("rp0_freq")}
+                "max": g("max_freq"), "rpn": g("rpn_freq"), "rp0": g("rp0_freq"), "rpa": g("rpa_freq")}
 
     def power(self):
         if not self.hwmon:
@@ -327,6 +327,16 @@ class XeGpu:
 
     def read_temp_limit(self):
         return _int(self.temp_node())  # degC, or None
+
+    def freq_node(self):
+        return os.path.join(self.card or "_", "device/tile0/gt0/oc/freq_offset")
+
+    @property
+    def freq_available(self):
+        return os.path.exists(self.freq_node())
+
+    def read_freq_offset(self):
+        return _int(self.freq_node())  # MHz, or None
 
 
 PRESETS = {
@@ -1166,7 +1176,7 @@ class VoltageCurveView(Gtk.Box):
         self._tgt = []             # cached monotonic target curve (mV per point)
         self._drag = None
         self._loading = True
-        self.vsec = self.msec = self.tsec = None   # OC section boxes (gated on unsupported GPUs)
+        self.vsec = self.fsec = self.msec = self.tsec = None   # OC section boxes (gated on unsupported GPUs)
         self._oc_gated_done = False
 
         # ===== top strip: live telemetry (left) + profile manager (right) =====
@@ -1283,8 +1293,9 @@ class VoltageCurveView(Gtk.Box):
             tip="Idle clock floor. Lower (e.g. 400) drops idle power/heat; still boosts under load.",
             on_change=self._on_knob)
         pr += 1
+        cmax_hi = max(chi, cl.get("rpa") or chi) + (600 if self.gpu.freq_available else 0)
         self.f_cmax = SliderField(
-            pgrid, pr, "go-last-symbolic", "Max clock", clo, chi, 50, self.cmax_applied, "MHz",
+            pgrid, pr, "go-last-symbolic", "Max clock", clo, cmax_hi, 50, self.cmax_applied, "MHz",
             tip="Clock ceiling under load. Lower for less heat/noise; raise to the hardware max for "
                 "peak performance.", on_change=self._on_knob)
         pr += 1
@@ -1306,6 +1317,21 @@ class VoltageCurveView(Gtk.Box):
             pgrid.attach(gi, 0, pr, 1, 1); pgrid.attach(glbox, 1, pr, 1, 1)
             pgrid.attach(self.profile_dd, 2, pr, 1, 1)
         psec.append(pgrid); right.append(psec)
+
+        # --- Section: Core Frequency Offset ---
+        self.f_freq = None
+        if self.gpu.freq_available:
+            fsec = card("Core Frequency",
+                        "GPU frequency offset via PCODE (shifts the RPa boost ceiling and VF curve). "
+                        "Raise Max clock above to match the new ceiling.")
+            fgrid = Gtk.Grid(column_spacing=12, row_spacing=10)
+            self.freq_applied = 0; self.freq_stock = 0
+            self.f_freq = SliderField(
+                fgrid, 0, "go-up-symbolic", "Freq offset",
+                -300, 600, 25, 0, "MHz",
+                tip="Shifts GPU boost ceiling (RPa) in MHz. Applied before voltage offset and max clock.",
+                on_change=self._on_knob)
+            fsec.append(fgrid); self.fsec = fsec; right.append(fsec)
 
         # --- Section: Memory ---
         self.f_mem = None
@@ -1510,6 +1536,10 @@ class VoltageCurveView(Gtk.Box):
                 self.anchor_off = [0 for _ in self.anchor_i]
             self.f_off.value = self.applied
             self.f_off.set_enabled(self.mode == "offset")
+        if self.f_freq is not None:
+            fo = self.gpu.read_freq_offset()
+            if fo is not None:
+                self.freq_applied = fo; self.f_freq.value = fo
         if self.f_mem is not None:
             mbps = self.gpu.read_mem_speed()
             if mbps:
@@ -1570,7 +1600,7 @@ class VoltageCurveView(Gtk.Box):
         if functional or self._oc_gated_done:
             return
         self._oc_gated_done = True
-        for w in (self.vsec, self.msec, self.tsec, self.prof_dd, self.prof_save_btn,
+        for w in (self.vsec, self.fsec, self.msec, self.tsec, self.prof_dd, self.prof_save_btn,
                   self.prof_load_btn, self.prof_del_btn, self.reset_btn):
             if w is not None:
                 w.set_sensitive(False)
@@ -1657,6 +1687,8 @@ class VoltageCurveView(Gtk.Box):
         changed = self._vf_changed()
         if self.f_pow is not None:
             changed |= int(self.f_pow.value) != int(self.pow_applied)
+        if self.f_freq is not None:
+            changed |= int(self.f_freq.value) != int(self.freq_applied)
         if self.f_mem is not None:
             changed |= int(self.f_mem.value * 1000) != int(self.mem_applied)
         if self.f_temp is not None:
@@ -1676,6 +1708,8 @@ class VoltageCurveView(Gtk.Box):
         self.f_vlim.mark(self._vlim() < VMAX_MV)
         if self.f_pow is not None:
             self.f_pow.mark(int(self.f_pow.value) != int(self.pow_applied))
+        if self.f_freq is not None:
+            self.f_freq.mark(int(self.f_freq.value) != int(self.freq_applied))
         if self.f_mem is not None:
             self.f_mem.mark(int(self.f_mem.value * 1000) != int(self.mem_applied))
         if self.f_temp is not None:
@@ -1692,6 +1726,12 @@ class VoltageCurveView(Gtk.Box):
     # ---- apply / reset ----
     def _apply(self, *_):
         queue = []
+        if self.f_freq is not None:
+            wf = int(self.f_freq.value)
+            if wf != int(self.freq_applied):
+                queue.append((["xe-gpu-oc", "freq", str(wf)],
+                              lambda wf=wf: setattr(self, "freq_applied", wf),
+                              f"freq {'+' if wf > 0 else ''}{wf} MHz"))
         if self._vf_changed():
             if self.mode == "offset" and self._vlim() >= VMAX_MV:
                 off = int(self.f_off.value)
@@ -1758,7 +1798,7 @@ class VoltageCurveView(Gtk.Box):
 
     def _reset(self, *_):
         def after_oc():
-            self.applied = 0; self.applied_curve = None
+            self.applied = 0; self.applied_curve = None; self.freq_applied = 0
             run_priv(["xe-gpu-tune", "reset"], self.window, self._load)   # then power/clocks/profile
         run_priv(["xe-gpu-oc", "reset"], self.window, after_oc)
         self.window.toast("Restoring stock curve + power/clocks + memory + temp…")
